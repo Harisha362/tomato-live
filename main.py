@@ -174,6 +174,7 @@ async def payment_webhook(request: Request):
         genuine = False
         secret = os.environ.get("PAYMENT_WEBHOOK_SECRET", "")
     print("DEBUG secret length:", len(secret), "| signature ok:", genuine, "| header:", "X-Signature" in request.headers, flush=True)
+    print("DEBUG names:", [repr(k) for k in os.environ if "PAY" in k.upper() or "WEBHOOK" in k.upper()], flush=True)
     # reject fake messages and ones older than 5 minutes
     if not genuine or abs(time.time() - sent_at) > 300:
         raise HTTPException(401, "Invalid signature")
