@@ -146,9 +146,49 @@ def change_status(order_id: int, body: NewStatus, user=Depends(current_user)):
         raise HTTPException(409, f"Cannot go from {order['status']} to {body.status}")
     if user["role"] not in who + ["admin"]:
         raise HTTPException(403, "Your role cannot do this")
+    if body.status == "ACCEPTED" and not order["paid"]:
+        raise HTTPException(409, "Order is not paid yet")
     # update only if nobody changed the status in the meantime
     updated = query("UPDATE orders SET status = %s WHERE id = %s AND status = %s RETURNING *",
                     (body.status, order_id, order["status"]))
     if not updated:
         raise HTTPException(409, "Order was just changed, try again")
     return updated
+    # ========== PAYMENTS ==========
+import hashlib, hmac, json, time
+from fastapi import Request
+
+query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS paid BOOLEAN NOT NULL DEFAULT FALSE")
+query("CREATE TABLE IF NOT EXISTS payment_events (id TEXT PRIMARY KEY)")
+
+@app.post("/api/payments/webhook")
+async def payment_webhook(request: Request):
+    raw = await request.body()
+    try:
+        parts = dict(p.split("=", 1) for p in request.headers["X-Signature"].split(","))
+        sent_at = int(parts["t"])
+        expected = hmac.new(os.environ["PAYMENT_WEBHOOK_SECRET"].encode(),
+                            f"{sent_at}.".encode() + raw, hashlib.sha256).hexdigest()
+        genuine = hmac.compare_digest(expected.encode(), parts["v1"].encode())
+    except (KeyError, ValueError):
+        genuine = False
+    # reject fake messages and ones older than 5 minutes
+    if not genuine or abs(time.time() - sent_at) > 300:
+        raise HTTPException(401, "Invalid signature")
+    try:
+        event = json.loads(raw)
+        event_id, kind = str(event["id"]), event["type"]
+        order_id, amount = int(event["data"]["order_id"]), event["data"]["amount"]
+    except (KeyError, ValueError, TypeError):
+        raise HTTPException(400, "Bad event")
+    if kind != "payment.succeeded":
+        raise HTTPException(400, "Unknown event type")
+    if not query("SELECT id FROM orders WHERE id = %s AND total = %s", (order_id, amount)):
+        raise HTTPException(400, "Order or amount does not match")
+    # remember the event and mark paid in one step, so a repeat does nothing
+    first_time = query("""WITH ev AS (INSERT INTO payment_events (id) VALUES (%s)
+                              ON CONFLICT DO NOTHING RETURNING id)
+                          UPDATE orders SET paid = TRUE
+                          WHERE id = %s AND EXISTS (SELECT 1 FROM ev) RETURNING id""",
+                       (event_id, order_id))
+    return {"ok": True, "duplicate": first_time is None}
