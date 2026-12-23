@@ -70,3 +70,85 @@ def login(body: Login):
 @app.get("/api/auth/me")
 def me(user=Depends(current_user)):
     return {"id": user["sub"], "role": user["role"]}
+    # ========== ORDERS ==========
+from fastapi import Header
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteError
+
+query("""CREATE TABLE IF NOT EXISTS orders (
+    id SERIAL PRIMARY KEY,
+    customer_id INT NOT NULL,
+    restaurant_id INT NOT NULL,
+    rider_id INT,
+    total INT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PLACED',
+    idem_key TEXT NOT NULL,
+    UNIQUE (customer_id, idem_key))""")
+
+# every error looks the same
+@app.exception_handler(StarletteError)
+def http_error(request, exc):
+    return JSONResponse({"error": {"code": exc.status_code, "message": exc.detail}}, exc.status_code)
+
+@app.exception_handler(RequestValidationError)
+def input_error(request, exc):
+    first = exc.errors()[0]
+    return JSONResponse({"error": {"code": 422, "message": f"{first['loc'][-1]}: {first['msg']}"}}, 422)
+
+# (from status, to status): who is allowed
+ALLOWED = {
+    ("PLACED", "ACCEPTED"): ["restaurant"],
+    ("ACCEPTED", "READY"): ["restaurant"],
+    ("READY", "PICKED_UP"): ["rider"],
+    ("PICKED_UP", "DELIVERED"): ["rider"],
+    ("PLACED", "CANCELLED"): ["customer", "restaurant"],
+    ("ACCEPTED", "CANCELLED"): ["restaurant"],
+}
+
+class NewOrder(BaseModel):
+    restaurant_id: int
+    total: int = Field(gt=0, le=100000)
+
+class NewStatus(BaseModel):
+    status: str
+
+def find_order(order_id, user):
+    order = query("SELECT * FROM orders WHERE id = %s", (order_id,))
+    # people can only see their own orders
+    if not order or (user["role"] != "admin" and str(order[user["role"] + "_id"]) != user["sub"]):
+        raise HTTPException(404, "Order not found")
+    return order
+
+@app.post("/api/orders", status_code=201)
+def create_order(body: NewOrder, idempotency_key: str = Header(min_length=1, max_length=100),
+                 user=Depends(current_user)):
+    if user["role"] != "customer":
+        raise HTTPException(403, "Only customers can order")
+    if not query("SELECT id FROM users WHERE id = %s AND role = 'restaurant'", (body.restaurant_id,)):
+        raise HTTPException(404, "Restaurant not found")
+    query("""INSERT INTO orders (customer_id, restaurant_id, total, idem_key)
+             VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING id""",
+          (user["sub"], body.restaurant_id, body.total, idempotency_key))
+    # same key again returns the same order
+    return query("SELECT * FROM orders WHERE customer_id = %s AND idem_key = %s",
+                 (user["sub"], idempotency_key))
+
+@app.get("/api/orders/{order_id}")
+def get_order(order_id: int, user=Depends(current_user)):
+    return find_order(order_id, user)
+
+@app.post("/api/orders/{order_id}/status")
+def change_status(order_id: int, body: NewStatus, user=Depends(current_user)):
+    order = find_order(order_id, user)
+    who = ALLOWED.get((order["status"], body.status))
+    if who is None:
+        raise HTTPException(409, f"Cannot go from {order['status']} to {body.status}")
+    if user["role"] not in who + ["admin"]:
+        raise HTTPException(403, "Your role cannot do this")
+    # update only if nobody changed the status in the meantime
+    updated = query("UPDATE orders SET status = %s WHERE id = %s AND status = %s RETURNING *",
+                    (body.status, order_id, order["status"]))
+    if not updated:
+        raise HTTPException(409, "Order was just changed, try again")
+    return updated
