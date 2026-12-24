@@ -258,3 +258,92 @@ def update_location(rider_id: int, body: Point, user=Depends(current_user)):
         raise HTTPException(403, "Riders can only update their own location")
     save_location(rider_id, body.lat, body.lng)
     return {"ok": True}
+    # ========== DISPATCH ==========
+import threading
+
+query("""CREATE TABLE IF NOT EXISTS offers (
+    id SERIAL PRIMARY KEY, order_id INT NOT NULL, rider_id INT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'OPEN', expires_at TIMESTAMPTZ NOT NULL)""")
+query("CREATE UNIQUE INDEX IF NOT EXISTS one_open_offer ON offers (order_id) WHERE status = 'OPEN'")
+
+def later(order_id, seconds):
+    r.zadd("dispatch", {str(order_id): time.time() + seconds})
+
+def dispatch(order_id):
+    query("UPDATE offers SET status='EXPIRED' WHERE order_id=%s AND status='OPEN' AND expires_at<=now()", (order_id,))
+    order = query("""SELECT o.status, o.rider_id, u.lat, u.lng FROM orders o
+                     JOIN users u ON u.id = o.restaurant_id WHERE o.id=%s""", (order_id,))
+    if not order or order["status"] != "READY" or order["rider_id"] or order["lat"] is None:
+        return
+    if query("SELECT id FROM offers WHERE order_id=%s AND status='OPEN'", (order_id,)):
+        return later(order_id, 2)
+    online = set(r.zrangebyscore("riders:seen", time.time() - 60, "+inf"))
+    near = r.geosearch("riders", longitude=order["lng"], latitude=order["lat"],
+                       radius=5, unit="km", sort="ASC")
+    ids = [int(i) for i in near if i in online]
+    # nearest rider who has space and was not just offered this order
+    rider = query("""SELECT u.id FROM unnest(%s::int[]) WITH ORDINALITY AS c(id, pos)
+        JOIN users u ON u.id = c.id
+        WHERE NOT EXISTS (SELECT 1 FROM offers f WHERE f.order_id=%s AND f.rider_id=u.id
+                          AND f.expires_at > now() - interval '5 minutes')
+          AND u.capacity >
+              (SELECT count(*) FROM orders WHERE rider_id=u.id AND status IN ('READY','PICKED_UP'))
+            + (SELECT count(*) FROM offers WHERE rider_id=u.id AND status='OPEN' AND expires_at>now())
+        ORDER BY c.pos LIMIT 1""", (ids, order_id))
+    if rider:
+        query("INSERT INTO offers (order_id, rider_id, expires_at) VALUES (%s, %s, now() + interval '30 seconds')",
+              (order_id, rider["id"]))
+    later(order_id, 2)   # check again soon
+
+def worker():   # runs in the background, never inside a request
+    while True:
+        try:
+            due = r.zrangebyscore("dispatch", 0, time.time(), start=0, num=1)
+            if due and r.zrem("dispatch", due[0]):
+                try:
+                    dispatch(int(due[0]))
+                except Exception:
+                    later(due[0], 3)
+                    raise
+            else:
+                time.sleep(0.5)
+        except Exception as e:
+            print("dispatch error:", e, flush=True)
+            time.sleep(1)
+
+@app.get("/api/riders/{rider_id}/offers")
+def rider_offers(rider_id: int, user=Depends(current_user)):
+    if user["role"] != "rider" or user["sub"] != str(rider_id):
+        raise HTTPException(403, "Not your offers")
+    row = query("""SELECT json_agg(json_build_object('offer_id', id, 'order_id', order_id)) AS offers
+                   FROM offers WHERE rider_id=%s AND status='OPEN' AND expires_at>now()""", (rider_id,))
+    return {"offers": row["offers"] or []}
+
+@app.post("/api/riders/{rider_id}/offers/{offer_id}/accept")
+def accept_offer(rider_id: int, offer_id: int, user=Depends(current_user)):
+    if user["role"] != "rider" or user["sub"] != str(rider_id):
+        raise HTTPException(403, "Not your offer")
+    # one transaction: everything succeeds, or nothing changes
+    with psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row) as conn:
+        rider = conn.execute("SELECT capacity FROM users WHERE id=%s FOR UPDATE", (rider_id,)).fetchone()
+        offer = conn.execute("""UPDATE offers SET status='ACCEPTED' WHERE id=%s AND rider_id=%s
+            AND status='OPEN' AND expires_at>now() RETURNING order_id""", (offer_id, rider_id)).fetchone()
+        if not offer:
+            raise HTTPException(409, "Offer expired or already used")
+        load = conn.execute("SELECT count(*) AS n FROM orders WHERE rider_id=%s AND status IN ('READY','PICKED_UP')",
+                            (rider_id,)).fetchone()["n"]
+        if load >= rider["capacity"]:
+            raise HTTPException(409, "You are at full capacity")
+        order = conn.execute("""UPDATE orders SET rider_id=%s WHERE id=%s AND rider_id IS NULL
+            AND status='READY' RETURNING id""", (rider_id, offer["order_id"])).fetchone()
+        if not order:
+            raise HTTPException(409, "Order already taken")
+    return {"ok": True, "order_id": offer["order_id"]}
+
+# after a restart, queue any order still waiting for a rider
+query("SELECT 1")
+with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+    for (waiting,) in conn.execute("SELECT id FROM orders WHERE status='READY' AND rider_id IS NULL"):
+        later(waiting, 0)
+
+threading.Thread(target=worker, daemon=True).start()
