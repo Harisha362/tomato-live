@@ -348,3 +348,43 @@ with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
         later(waiting, 0)
 
 threading.Thread(target=worker, daemon=True).start()
+# ========== LIVE TRACKING ==========
+import asyncio, math
+from fastapi.responses import StreamingResponse
+
+def km_between(lat1, lng1, lat2, lng2):   # distance on the globe
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    a = (math.sin((p2 - p1) / 2) ** 2 +
+         math.cos(p1) * math.cos(p2) * math.sin(math.radians(lng2 - lng1) / 2) ** 2)
+    return 12742 * math.asin(math.sqrt(a))
+
+def snapshot(order_id):
+    o = query("""SELECT o.status, o.rider_id, s.lat AS rlat, s.lng AS rlng,
+                        c.lat AS clat, c.lng AS clng
+                 FROM orders o JOIN users s ON s.id = o.restaurant_id
+                 JOIN users c ON c.id = o.customer_id WHERE o.id = %s""", (order_id,))
+    pos = r.geopos("riders", str(o["rider_id"]))[0] if o["rider_id"] else None
+    data = {"order_id": order_id, "status": o["status"], "rider": None, "eta_minutes": None}
+    if pos:
+        lng, lat = pos
+        data["rider"] = {"lat": lat, "lng": lng, "online": is_online(o["rider_id"])}
+        if None not in (o["rlat"], o["clat"]) and o["status"] in ("READY", "PICKED_UP"):
+            if o["status"] == "PICKED_UP":
+                km = km_between(lat, lng, o["clat"], o["clng"])
+            else:   # rider goes to the restaurant first
+                km = (km_between(lat, lng, o["rlat"], o["rlng"]) +
+                      km_between(o["rlat"], o["rlng"], o["clat"], o["clng"]))
+            data["eta_minutes"] = math.ceil(km * 3) + 1   # about 20 km per hour
+    return data
+
+@app.get("/api/orders/{order_id}/track")
+def track(order_id: int, user=Depends(current_user)):
+    find_order(order_id, user)   # only your own order
+    async def events():
+        while True:
+            data = await asyncio.to_thread(snapshot, order_id)
+            yield f"data: {json.dumps(data)}\n\n"
+            if data["status"] in ("DELIVERED", "CANCELLED"):
+                break
+            await asyncio.sleep(2)
+    return StreamingResponse(events(), media_type="text/event-stream")
