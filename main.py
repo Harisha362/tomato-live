@@ -154,6 +154,8 @@ def change_status(order_id: int, body: NewStatus, user=Depends(current_user)):
     if not updated:
         raise HTTPException(409, "Order was just changed, try again")
     return updated
+    if body.status == "READY":
+        r.zadd("dispatch", {str(order_id): time.time()})   # put in the queue
     # ========== PAYMENTS ==========
 import hashlib, hmac, json, time
 from fastapi import Request
