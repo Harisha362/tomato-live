@@ -194,3 +194,65 @@ async def payment_webhook(request: Request):
                           WHERE id = %s AND EXISTS (SELECT 1 FROM ev) RETURNING id""",
                        (event_id, order_id))
     return {"ok": True, "duplicate": first_time is None}
+    # ========== RIDERS AND TEST HOOK ==========
+import uuid
+import redis
+
+r = redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
+
+query("""ALTER TABLE users ADD COLUMN IF NOT EXISTS capacity INT DEFAULT 2,
+         ADD COLUMN IF NOT EXISTS lat FLOAT, ADD COLUMN IF NOT EXISTS lng FLOAT""")
+
+class Point(BaseModel):
+    lat: float = Field(ge=-85, le=85)
+    lng: float = Field(ge=-180, le=180)
+
+class Actors(BaseModel):
+    riders: int = Field(0, ge=0, le=500)
+    restaurants: int = Field(0, ge=0, le=500)
+    customers: int = Field(0, ge=0, le=500)
+    near: Point
+    rider_capacity: int = Field(2, ge=1, le=10)
+
+def save_location(rider_id, lat, lng):
+    r.geoadd("riders", (lng, lat, str(rider_id)))      # where the rider is
+    r.zadd("riders:seen", {str(rider_id): time.time()})  # when we last heard
+
+def is_online(rider_id):
+    seen = r.zscore("riders:seen", str(rider_id))
+    return seen is not None and time.time() - seen < 60
+
+def nearest_riders(lat, lng, km=5):   # dispatch will use this
+    ids = r.geosearch("riders", longitude=lng, latitude=lat, radius=km, unit="km", sort="ASC")
+    return [int(i) for i in ids if is_online(i)]
+
+@app.post("/api/eval/actors")
+def create_actors(body: Actors):
+    if os.environ.get("ENABLE_EVAL") != "true":
+        raise HTTPException(404, "Not found")
+    hashed = bcrypt.hashpw(uuid.uuid4().hex.encode(), bcrypt.gensalt()).decode()
+    result = {}
+    for role in ["rider", "restaurant", "customer"]:
+        row = query("""WITH new AS (
+              INSERT INTO users (email, password_hash, role, capacity, lat, lng)
+              SELECT gen_random_uuid()::text || '@eval.test', %s, %s, %s, %s, %s
+              FROM generate_series(1, %s) RETURNING id)
+            SELECT array_agg(id) AS ids FROM new""",
+            (hashed, role, body.rider_capacity, body.near.lat, body.near.lng,
+             getattr(body, role + "s")))
+        people = []
+        for i in row["ids"] or []:
+            person = {"id": i, "token": make_token({"id": i, "role": role})}
+            if role == "rider":
+                person["capacity"] = body.rider_capacity
+                save_location(i, body.near.lat, body.near.lng)
+            people.append(person)
+        result[role + "s"] = people
+    return result
+
+@app.post("/api/riders/{rider_id}/location")
+def update_location(rider_id: int, body: Point, user=Depends(current_user)):
+    if user["role"] != "rider" or user["sub"] != str(rider_id):
+        raise HTTPException(403, "Riders can only update their own location")
+    save_location(rider_id, body.lat, body.lng)
+    return {"ok": True}
