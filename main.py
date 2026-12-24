@@ -388,3 +388,87 @@ def track(order_id: int, user=Depends(current_user)):
                 break
             await asyncio.sleep(2)
     return StreamingResponse(events(), media_type="text/event-stream")
+    # ========== AI SUPPORT ==========
+import httpx
+
+# the database keeps a diary of every status change
+query("""CREATE TABLE IF NOT EXISTS order_events (
+    id SERIAL PRIMARY KEY, order_id INT, status TEXT, at TIMESTAMPTZ DEFAULT now())""")
+query("""CREATE OR REPLACE FUNCTION log_order() RETURNS trigger AS $$
+    BEGIN INSERT INTO order_events (order_id, status) VALUES (NEW.id, NEW.status); RETURN NEW; END
+    $$ LANGUAGE plpgsql""")
+query("""CREATE OR REPLACE TRIGGER order_log AFTER INSERT OR UPDATE OF status ON orders
+    FOR EACH ROW EXECUTE FUNCTION log_order()""")
+
+if os.environ.get("ADMIN_PASSWORD"):
+    query("""INSERT INTO users (email, password_hash, role) VALUES ('admin@tomato.live', %s, 'admin')
+             ON CONFLICT DO NOTHING""",
+          (bcrypt.hashpw(os.environ["ADMIN_PASSWORD"].encode(), bcrypt.gensalt()).decode(),))
+
+def order_facts(order_id):
+    data = snapshot(order_id)
+    row = query("""SELECT EXTRACT(EPOCH FROM now() - at)::float / 60 AS m FROM order_events
+                   WHERE order_id=%s ORDER BY id DESC LIMIT 1""", (order_id,))
+    paid = query("SELECT paid FROM orders WHERE id=%s", (order_id,))["paid"]
+    mins = round(row["m"]) if row else 0
+    status = data["status"]
+    # the delay reason is decided by rules, not by the AI
+    reason = "none"
+    if status == "PLACED" and not paid:
+        reason = "payment_pending"
+    elif status in ("PLACED", "ACCEPTED") and mins > 20:
+        reason = "restaurant_slow"
+    elif status == "READY" and not data["rider"] and mins > 5:
+        reason = "no_rider_available"
+    elif status in ("READY", "PICKED_UP") and mins > 30:
+        reason = "delivery_slow"
+    return {"order_id": order_id, "status": status, "minutes_in_status": mins,
+            "eta_minutes": data["eta_minutes"], "rider_assigned": data["rider"] is not None,
+            "delay_reason": reason}
+
+class Question(BaseModel):
+    question: str = Field(min_length=3, max_length=300)
+    order_id: int | None = None
+
+TOOLS = [{"type": "function", "function": {
+    "name": "get_order_status", "description": "Real data about the customer's order",
+    "parameters": {"type": "object", "properties": {}}}}]
+
+def ask_ai(messages, choice):
+    res = httpx.post("https://api.groq.com/openai/v1/chat/completions", timeout=20,
+                     headers={"Authorization": "Bearer " + os.environ["GROQ_API_KEY"]},
+                     json={"model": "openai/gpt-oss-120b", "messages": messages,
+                           "tools": TOOLS, "tool_choice": choice})
+    res.raise_for_status()
+    return res.json()["choices"][0]["message"]
+
+@app.post("/api/support/ask")
+def support(body: Question, user=Depends(current_user)):
+    order_id = body.order_id
+    if order_id is None:   # use the customer's latest order
+        last = query("SELECT id FROM orders WHERE customer_id=%s ORDER BY id DESC LIMIT 1", (user["sub"],))
+        if not last:
+            return {"answer": "You have no orders yet.", "facts": None}
+        order_id = last["id"]
+    find_order(order_id, user)   # blocks other people's orders
+    facts = order_facts(order_id)
+    try:
+        messages = [{"role": "system", "content": "You are food delivery support. Use only the tool data. Never guess. Be brief."},
+                    {"role": "user", "content": body.question}]
+        first = ask_ai(messages, "required")
+        calls = first["tool_calls"]
+        messages.append({"role": "assistant", "tool_calls": calls})
+        for call in calls:
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(facts)})
+        answer = ask_ai(messages, "none")["content"]
+    except Exception as e:
+        print("AI error:", e, flush=True)
+        answer = f"Order {order_id} is {facts['status']}. Delay reason: {facts['delay_reason']}."
+    return {"answer": answer, "facts": facts}
+
+@app.get("/api/ops/delays")
+def delays(user=Depends(current_user)):
+    if user["role"] != "admin":
+        raise HTTPException(403, "Admin only")
+    row = query("SELECT array_agg(id) AS ids FROM (SELECT id FROM orders WHERE status NOT IN ('DELIVERED','CANCELLED') ORDER BY id DESC LIMIT 50) t")
+    return [f for f in map(order_facts, row["ids"] or []) if f["delay_reason"] != "none"]
