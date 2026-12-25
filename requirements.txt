@@ -1,6 +1,6 @@
 fastapi
 uvicorn
-psycopg[binary,pool]
+psycopg[binary]
 bcrypt
 pyjwt
 redis
