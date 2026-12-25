@@ -10,24 +10,6 @@ from fastapi.security import HTTPBearer
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
-# ---------- database ----------
-from psycopg_pool import ConnectionPool
-
-pool = ConnectionPool(os.environ["DATABASE_URL"], min_size=2, max_size=10,
-                      kwargs={"row_factory": dict_row, "prepare_threshold": None},
-                      check=ConnectionPool.check_connection, open=True)
-
-from psycopg_pool import ConnectionPool
-
-pool = ConnectionPool(os.environ["DATABASE_URL"], min_size=2, max_size=10,
-                      kwargs={"row_factory": dict_row, "prepare_threshold": None},
-                      check=ConnectionPool.check_connection, open=True)
-
-def query(sql, params=()):
-    with pool.connection() as conn:
-        cur = conn.execute(sql, params)
-        return cur.fetchone() if cur.description else None
-
 # ---------- what the user must send ----------
 class Login(BaseModel):
     email: str = Field(min_length=5)
@@ -328,7 +310,7 @@ def accept_offer(rider_id: int, offer_id: int, user=Depends(current_user)):
     if user["role"] != "rider" or user["sub"] != str(rider_id):
         raise HTTPException(403, "Not your offer")
     # one transaction: everything succeeds, or nothing changes
-        with pool.connection() as conn:
+        with psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row) as conn:
         rider = conn.execute("SELECT capacity FROM users WHERE id=%s FOR UPDATE", (rider_id,)).fetchone()
         offer = conn.execute("""UPDATE offers SET status='ACCEPTED' WHERE id=%s AND rider_id=%s
             AND status='OPEN' AND expires_at>now() RETURNING order_id""", (offer_id, rider_id)).fetchone()
@@ -350,8 +332,7 @@ with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
     for (waiting,) in conn.execute("SELECT id FROM orders WHERE status='READY' AND rider_id IS NULL"):
         later(waiting, 0)
 
-for _ in range(4):   # four dispatch workers instead of one
-    threading.Thread(target=worker, daemon=True).start()
+threading.Thread(target=worker, daemon=True).start()
 # ========== LIVE TRACKING ==========
 import asyncio, math
 from fastapi.responses import StreamingResponse
