@@ -322,7 +322,6 @@ def accept_offer(rider_id: int, offer_id: int, user=Depends(current_user)):
     if user["role"] != "rider" or user["sub"] != str(rider_id):
         raise HTTPException(403, "Not your offer")
     # one transaction: everything succeeds, or nothing changes
-        with psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row) as conn:
         with pool.connection() as conn:
         rider = conn.execute("SELECT capacity FROM users WHERE id=%s FOR UPDATE", (rider_id,)).fetchone()
         offer = conn.execute("""UPDATE offers SET status='ACCEPTED' WHERE id=%s AND rider_id=%s
