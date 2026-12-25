@@ -17,6 +17,12 @@ pool = ConnectionPool(os.environ["DATABASE_URL"], min_size=2, max_size=10,
                       kwargs={"row_factory": dict_row, "prepare_threshold": None},
                       check=ConnectionPool.check_connection, open=True)
 
+from psycopg_pool import ConnectionPool
+
+pool = ConnectionPool(os.environ["DATABASE_URL"], min_size=2, max_size=10,
+                      kwargs={"row_factory": dict_row, "prepare_threshold": None},
+                      check=ConnectionPool.check_connection, open=True)
+
 def query(sql, params=()):
     with pool.connection() as conn:
         cur = conn.execute(sql, params)
@@ -470,3 +476,18 @@ def delays(user=Depends(current_user)):
         raise HTTPException(403, "Admin only")
     row = query("SELECT array_agg(id) AS ids FROM (SELECT id FROM orders WHERE status NOT IN ('DELIVERED','CANCELLED') ORDER BY id DESC LIMIT 50) t")
     return [f for f in map(order_facts, row["ids"] or []) if f["delay_reason"] != "none"]
+  # ========== SPEED UP ==========
+from psycopg_pool import ConnectionPool
+
+# keep a few database connections open and reuse them
+pool = ConnectionPool(os.environ["DATABASE_URL"], min_size=2, max_size=10,
+                      kwargs={"row_factory": dict_row, "prepare_threshold": None},
+                      check=ConnectionPool.check_connection, open=True)
+
+def query(sql, params=()):   # this newer version replaces the one at the top
+    with pool.connection() as conn:
+        cur = conn.execute(sql, params)
+        return cur.fetchone() if cur.description else None
+
+for _ in range(3):   # three more dispatch workers, four in total
+    threading.Thread(target=worker, daemon=True).start()
