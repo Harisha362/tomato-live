@@ -1,16 +1,86 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import math
 import os
+import threading
+import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 import bcrypt
+import httpx
 import jwt
-import psycopg
-from fastapi import Depends, FastAPI, HTTPException
+import redis
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPBearer
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteError
 
-# ---------- what the user must send ----------
+# ========== SETUP ==========
+pool = ConnectionPool(os.environ["DATABASE_URL"], min_size=2, max_size=10,
+                      kwargs={"row_factory": dict_row, "prepare_threshold": None},
+                      check=ConnectionPool.check_connection, open=True)
+r = redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
+app = FastAPI(title="Tomato Live")
+bearer = HTTPBearer()
+
+def query(sql, params=()):
+    """Run one SQL command and return the first row, if any."""
+    with pool.connection() as conn:
+        cur = conn.execute(sql, params)
+        return cur.fetchone() if cur.description else None
+
+# ========== TABLES ==========
+query("""CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY, email TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL, role TEXT NOT NULL)""")
+query("""ALTER TABLE users ADD COLUMN IF NOT EXISTS capacity INT DEFAULT 2,
+    ADD COLUMN IF NOT EXISTS lat FLOAT, ADD COLUMN IF NOT EXISTS lng FLOAT""")
+query("""CREATE TABLE IF NOT EXISTS orders (
+    id SERIAL PRIMARY KEY, customer_id INT NOT NULL, restaurant_id INT NOT NULL,
+    rider_id INT, total INT NOT NULL, status TEXT NOT NULL DEFAULT 'PLACED',
+    idem_key TEXT NOT NULL, UNIQUE (customer_id, idem_key))""")
+query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS paid BOOLEAN NOT NULL DEFAULT FALSE")
+query("CREATE TABLE IF NOT EXISTS payment_events (id TEXT PRIMARY KEY)")
+query("""CREATE TABLE IF NOT EXISTS offers (
+    id SERIAL PRIMARY KEY, order_id INT NOT NULL, rider_id INT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'OPEN', expires_at TIMESTAMPTZ NOT NULL)""")
+query("CREATE UNIQUE INDEX IF NOT EXISTS one_open_offer ON offers (order_id) WHERE status = 'OPEN'")
+# a diary of every status change, used to explain delays
+query("""CREATE TABLE IF NOT EXISTS order_events (
+    id SERIAL PRIMARY KEY, order_id INT, status TEXT, at TIMESTAMPTZ DEFAULT now())""")
+query("""CREATE OR REPLACE FUNCTION log_order() RETURNS trigger AS $$
+    BEGIN INSERT INTO order_events (order_id, status) VALUES (NEW.id, NEW.status); RETURN NEW; END
+    $$ LANGUAGE plpgsql""")
+query("""CREATE OR REPLACE TRIGGER order_log AFTER INSERT OR UPDATE OF status ON orders
+    FOR EACH ROW EXECUTE FUNCTION log_order()""")
+
+if os.environ.get("ADMIN_PASSWORD"):
+    query("""INSERT INTO users (email, password_hash, role) VALUES ('admin@tomato.live', %s, 'admin')
+             ON CONFLICT DO NOTHING""",
+          (bcrypt.hashpw(os.environ["ADMIN_PASSWORD"].encode()[:72], bcrypt.gensalt()).decode(),))
+
+# ========== ERRORS (every error looks the same) ==========
+def error(status, message):
+    return JSONResponse({"error": {"code": status, "message": message}}, status)
+
+@app.exception_handler(StarletteError)
+def http_error(request, exc):
+    return error(exc.status_code, exc.detail)
+
+@app.exception_handler(RequestValidationError)
+def input_error(request, exc):
+    first = exc.errors()[0]
+    return error(422, f"{first['loc'][-1]}: {first['msg']}")
+
+# ========== INPUT SHAPES ==========
 class Login(BaseModel):
     email: str = Field(min_length=5)
     password: str = Field(min_length=8, max_length=64)
@@ -18,7 +88,29 @@ class Login(BaseModel):
 class Register(Login):
     role: Literal["customer", "restaurant", "rider"]
 
-# ---------- token (digital ID card) ----------
+class NewOrder(BaseModel):
+    restaurant_id: int
+    total: int = Field(gt=0, le=100000)
+
+class NewStatus(BaseModel):
+    status: str
+
+class Point(BaseModel):
+    lat: float = Field(ge=-85, le=85)
+    lng: float = Field(ge=-180, le=180)
+
+class Actors(BaseModel):
+    riders: int = Field(0, ge=0, le=500)
+    restaurants: int = Field(0, ge=0, le=500)
+    customers: int = Field(0, ge=0, le=500)
+    near: Point
+    rider_capacity: int = Field(2, ge=1, le=10)
+
+class Question(BaseModel):
+    question: str = Field(min_length=3, max_length=300)
+    order_id: int | None = None
+
+# ========== LOGIN ==========
 def make_token(user):
     data = {"sub": str(user["id"]), "role": user["role"],
             "exp": datetime.now(timezone.utc) + timedelta(days=1)}
@@ -30,7 +122,10 @@ def current_user(cred=Depends(bearer)):
     except jwt.InvalidTokenError:
         raise HTTPException(401, "Token invalid or expired")
 
-# ---------- addresses ----------
+def must_be_rider(user, rider_id):
+    if user["role"] != "rider" or user["sub"] != str(rider_id):
+        raise HTTPException(403, "Riders can only act for themselves")
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -55,34 +150,9 @@ def login(body: Login):
 @app.get("/api/auth/me")
 def me(user=Depends(current_user)):
     return {"id": user["sub"], "role": user["role"]}
-    # ========== ORDERS ==========
-from fastapi import Header
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
-from starlette.exceptions import HTTPException as StarletteError
 
-query("""CREATE TABLE IF NOT EXISTS orders (
-    id SERIAL PRIMARY KEY,
-    customer_id INT NOT NULL,
-    restaurant_id INT NOT NULL,
-    rider_id INT,
-    total INT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'PLACED',
-    idem_key TEXT NOT NULL,
-    UNIQUE (customer_id, idem_key))""")
-
-# every error looks the same
-@app.exception_handler(StarletteError)
-def http_error(request, exc):
-    return JSONResponse({"error": {"code": exc.status_code, "message": exc.detail}}, exc.status_code)
-
-@app.exception_handler(RequestValidationError)
-def input_error(request, exc):
-    first = exc.errors()[0]
-    return JSONResponse({"error": {"code": 422, "message": f"{first['loc'][-1]}: {first['msg']}"}}, 422)
-
-# (from status, to status): who is allowed
-ALLOWED = {
+# ========== ORDERS ==========
+ALLOWED = {   # (from, to): who may do it
     ("PLACED", "ACCEPTED"): ["restaurant"],
     ("ACCEPTED", "READY"): ["restaurant"],
     ("READY", "PICKED_UP"): ["rider"],
@@ -91,16 +161,8 @@ ALLOWED = {
     ("ACCEPTED", "CANCELLED"): ["restaurant"],
 }
 
-class NewOrder(BaseModel):
-    restaurant_id: int
-    total: int = Field(gt=0, le=100000)
-
-class NewStatus(BaseModel):
-    status: str
-
 def find_order(order_id, user):
     order = query("SELECT * FROM orders WHERE id = %s", (order_id,))
-    # people can only see their own orders
     if not order or (user["role"] != "admin" and str(order[user["role"] + "_id"]) != user["sub"]):
         raise HTTPException(404, "Order not found")
     return order
@@ -115,7 +177,6 @@ def create_order(body: NewOrder, idempotency_key: str = Header(min_length=1, max
     query("""INSERT INTO orders (customer_id, restaurant_id, total, idem_key)
              VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING id""",
           (user["sub"], body.restaurant_id, body.total, idempotency_key))
-    # same key again returns the same order
     return query("SELECT * FROM orders WHERE customer_id = %s AND idem_key = %s",
                  (user["sub"], idempotency_key))
 
@@ -133,36 +194,27 @@ def change_status(order_id: int, body: NewStatus, user=Depends(current_user)):
         raise HTTPException(403, "Your role cannot do this")
     if body.status == "ACCEPTED" and not order["paid"]:
         raise HTTPException(409, "Order is not paid yet")
-    # update only if nobody changed the status in the meantime
     updated = query("UPDATE orders SET status = %s WHERE id = %s AND status = %s RETURNING *",
                     (body.status, order_id, order["status"]))
     if not updated:
         raise HTTPException(409, "Order was just changed, try again")
     if body.status == "READY":
-        r.zadd("dispatch", {str(order_id): time.time()})   # put in the queue
+        later(order_id, 0)   # put in the dispatch queue
     return updated
-   
-    # ========== PAYMENTS ==========
-import hashlib, hmac, json, time
-from fastapi import Request
 
-query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS paid BOOLEAN NOT NULL DEFAULT FALSE")
-query("CREATE TABLE IF NOT EXISTS payment_events (id TEXT PRIMARY KEY)")
-
+# ========== PAYMENTS ==========
 @app.post("/api/payments/webhook")
 async def payment_webhook(request: Request):
     raw = await request.body()
-    # test value from the task, used only if Render does not provide one
+    # public test value from the task, used only if the environment has none
     secret = os.environ.get("PAYMENT_WEBHOOK_SECRET") or "whsec_aiopen_r2_test"
     try:
         parts = dict(p.split("=", 1) for p in request.headers["X-Signature"].split(","))
         sent_at = int(parts["t"])
-        expected = hmac.new(secret.encode(), f"{sent_at}.".encode() + raw,
-                            hashlib.sha256).hexdigest()
+        expected = hmac.new(secret.encode(), f"{sent_at}.".encode() + raw, hashlib.sha256).hexdigest()
         genuine = hmac.compare_digest(expected.encode(), parts["v1"].encode())
     except (KeyError, ValueError):
         genuine = False
-    # reject fake messages and ones older than 5 minutes
     if not genuine or abs(time.time() - sent_at) > 300:
         raise HTTPException(401, "Invalid signature")
     try:
@@ -175,44 +227,21 @@ async def payment_webhook(request: Request):
         raise HTTPException(400, "Unknown event type")
     if not query("SELECT id FROM orders WHERE id = %s AND total = %s", (order_id, amount)):
         raise HTTPException(400, "Order or amount does not match")
-    # remember the event and mark paid in one step, so a repeat does nothing
     first_time = query("""WITH ev AS (INSERT INTO payment_events (id) VALUES (%s)
                               ON CONFLICT DO NOTHING RETURNING id)
                           UPDATE orders SET paid = TRUE
                           WHERE id = %s AND EXISTS (SELECT 1 FROM ev) RETURNING id""",
                        (event_id, order_id))
     return {"ok": True, "duplicate": first_time is None}
-    # ========== RIDERS AND TEST HOOK ==========
-import uuid
-import redis
 
-r = redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
-
-query("""ALTER TABLE users ADD COLUMN IF NOT EXISTS capacity INT DEFAULT 2,
-         ADD COLUMN IF NOT EXISTS lat FLOAT, ADD COLUMN IF NOT EXISTS lng FLOAT""")
-
-class Point(BaseModel):
-    lat: float = Field(ge=-85, le=85)
-    lng: float = Field(ge=-180, le=180)
-
-class Actors(BaseModel):
-    riders: int = Field(0, ge=0, le=500)
-    restaurants: int = Field(0, ge=0, le=500)
-    customers: int = Field(0, ge=0, le=500)
-    near: Point
-    rider_capacity: int = Field(2, ge=1, le=10)
-
+# ========== RIDER LOCATIONS ==========
 def save_location(rider_id, lat, lng):
-    r.geoadd("riders", (lng, lat, str(rider_id)))      # where the rider is
-    r.zadd("riders:seen", {str(rider_id): time.time()})  # when we last heard
+    r.geoadd("riders", (lng, lat, str(rider_id)))
+    r.zadd("riders:seen", {str(rider_id): time.time()})
 
 def is_online(rider_id):
     seen = r.zscore("riders:seen", str(rider_id))
     return seen is not None and time.time() - seen < 60
-
-def nearest_riders(lat, lng, km=5):   # dispatch will use this
-    ids = r.geosearch("riders", longitude=lng, latitude=lat, radius=km, unit="km", sort="ASC")
-    return [int(i) for i in ids if is_online(i)]
 
 @app.post("/api/eval/actors")
 def create_actors(body: Actors):
@@ -240,18 +269,11 @@ def create_actors(body: Actors):
 
 @app.post("/api/riders/{rider_id}/location")
 def update_location(rider_id: int, body: Point, user=Depends(current_user)):
-    if user["role"] != "rider" or user["sub"] != str(rider_id):
-        raise HTTPException(403, "Riders can only update their own location")
+    must_be_rider(user, rider_id)
     save_location(rider_id, body.lat, body.lng)
     return {"ok": True}
-    # ========== DISPATCH ==========
-import threading
 
-query("""CREATE TABLE IF NOT EXISTS offers (
-    id SERIAL PRIMARY KEY, order_id INT NOT NULL, rider_id INT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'OPEN', expires_at TIMESTAMPTZ NOT NULL)""")
-query("CREATE UNIQUE INDEX IF NOT EXISTS one_open_offer ON offers (order_id) WHERE status = 'OPEN'")
-
+# ========== DISPATCH ==========
 def later(order_id, seconds):
     r.zadd("dispatch", {str(order_id): time.time() + seconds})
 
@@ -267,7 +289,6 @@ def dispatch(order_id):
     near = r.geosearch("riders", longitude=order["lng"], latitude=order["lat"],
                        radius=5, unit="km", sort="ASC")
     ids = [int(i) for i in near if i in online]
-    # nearest rider who has space and was not just offered this order
     rider = query("""SELECT u.id FROM unnest(%s::int[]) WITH ORDINALITY AS c(id, pos)
         JOIN users u ON u.id = c.id
         WHERE NOT EXISTS (SELECT 1 FROM offers f WHERE f.order_id=%s AND f.rider_id=u.id
@@ -277,9 +298,9 @@ def dispatch(order_id):
             + (SELECT count(*) FROM offers WHERE rider_id=u.id AND status='OPEN' AND expires_at>now())
         ORDER BY c.pos LIMIT 1""", (ids, order_id))
     if rider:
-        query("INSERT INTO offers (order_id, rider_id, expires_at) VALUES (%s, %s, now() + interval '30 seconds')",
-              (order_id, rider["id"]))
-    later(order_id, 2)   # check again soon
+        query("""INSERT INTO offers (order_id, rider_id, expires_at)
+                 VALUES (%s, %s, now() + interval '30 seconds')""", (order_id, rider["id"]))
+    later(order_id, 2)
 
 def worker():   # runs in the background, never inside a request
     while True:
@@ -299,25 +320,22 @@ def worker():   # runs in the background, never inside a request
 
 @app.get("/api/riders/{rider_id}/offers")
 def rider_offers(rider_id: int, user=Depends(current_user)):
-    if user["role"] != "rider" or user["sub"] != str(rider_id):
-        raise HTTPException(403, "Not your offers")
+    must_be_rider(user, rider_id)
     row = query("""SELECT json_agg(json_build_object('offer_id', id, 'order_id', order_id)) AS offers
                    FROM offers WHERE rider_id=%s AND status='OPEN' AND expires_at>now()""", (rider_id,))
     return {"offers": row["offers"] or []}
 
 @app.post("/api/riders/{rider_id}/offers/{offer_id}/accept")
 def accept_offer(rider_id: int, offer_id: int, user=Depends(current_user)):
-    if user["role"] != "rider" or user["sub"] != str(rider_id):
-        raise HTTPException(403, "Not your offer")
-    # one transaction: everything succeeds, or nothing changes
-        with psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row) as conn:
+    must_be_rider(user, rider_id)
+    with pool.connection() as conn:   # one transaction: all or nothing
         rider = conn.execute("SELECT capacity FROM users WHERE id=%s FOR UPDATE", (rider_id,)).fetchone()
         offer = conn.execute("""UPDATE offers SET status='ACCEPTED' WHERE id=%s AND rider_id=%s
             AND status='OPEN' AND expires_at>now() RETURNING order_id""", (offer_id, rider_id)).fetchone()
         if not offer:
             raise HTTPException(409, "Offer expired or already used")
-        load = conn.execute("SELECT count(*) AS n FROM orders WHERE rider_id=%s AND status IN ('READY','PICKED_UP')",
-                            (rider_id,)).fetchone()["n"]
+        load = conn.execute("""SELECT count(*) AS n FROM orders
+            WHERE rider_id=%s AND status IN ('READY','PICKED_UP')""", (rider_id,)).fetchone()["n"]
         if load >= rider["capacity"]:
             raise HTTPException(409, "You are at full capacity")
         order = conn.execute("""UPDATE orders SET rider_id=%s WHERE id=%s AND rider_id IS NULL
@@ -326,18 +344,8 @@ def accept_offer(rider_id: int, offer_id: int, user=Depends(current_user)):
             raise HTTPException(409, "Order already taken")
     return {"ok": True, "order_id": offer["order_id"]}
 
-# after a restart, queue any order still waiting for a rider
-query("SELECT 1")
-with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
-    for (waiting,) in conn.execute("SELECT id FROM orders WHERE status='READY' AND rider_id IS NULL"):
-        later(waiting, 0)
-
-threading.Thread(target=worker, daemon=True).start()
 # ========== LIVE TRACKING ==========
-import asyncio, math
-from fastapi.responses import StreamingResponse
-
-def km_between(lat1, lng1, lat2, lng2):   # distance on the globe
+def km_between(lat1, lng1, lat2, lng2):
     p1, p2 = math.radians(lat1), math.radians(lat2)
     a = (math.sin((p2 - p1) / 2) ** 2 +
          math.cos(p1) * math.cos(p2) * math.sin(math.radians(lng2 - lng1) / 2) ** 2)
@@ -356,15 +364,15 @@ def snapshot(order_id):
         if None not in (o["rlat"], o["clat"]) and o["status"] in ("READY", "PICKED_UP"):
             if o["status"] == "PICKED_UP":
                 km = km_between(lat, lng, o["clat"], o["clng"])
-            else:   # rider goes to the restaurant first
+            else:
                 km = (km_between(lat, lng, o["rlat"], o["rlng"]) +
                       km_between(o["rlat"], o["rlng"], o["clat"], o["clng"]))
-            data["eta_minutes"] = math.ceil(km * 3) + 1   # about 20 km per hour
+            data["eta_minutes"] = math.ceil(km * 3) + 1
     return data
 
 @app.get("/api/orders/{order_id}/track")
 def track(order_id: int, user=Depends(current_user)):
-    find_order(order_id, user)   # only your own order
+    find_order(order_id, user)
     async def events():
         while True:
             data = await asyncio.to_thread(snapshot, order_id)
@@ -373,23 +381,8 @@ def track(order_id: int, user=Depends(current_user)):
                 break
             await asyncio.sleep(2)
     return StreamingResponse(events(), media_type="text/event-stream")
-    # ========== AI SUPPORT ==========
-import httpx
 
-# the database keeps a diary of every status change
-query("""CREATE TABLE IF NOT EXISTS order_events (
-    id SERIAL PRIMARY KEY, order_id INT, status TEXT, at TIMESTAMPTZ DEFAULT now())""")
-query("""CREATE OR REPLACE FUNCTION log_order() RETURNS trigger AS $$
-    BEGIN INSERT INTO order_events (order_id, status) VALUES (NEW.id, NEW.status); RETURN NEW; END
-    $$ LANGUAGE plpgsql""")
-query("""CREATE OR REPLACE TRIGGER order_log AFTER INSERT OR UPDATE OF status ON orders
-    FOR EACH ROW EXECUTE FUNCTION log_order()""")
-
-if os.environ.get("ADMIN_PASSWORD"):
-    query("""INSERT INTO users (email, password_hash, role) VALUES ('admin@tomato.live', %s, 'admin')
-             ON CONFLICT DO NOTHING""",
-          (bcrypt.hashpw(os.environ["ADMIN_PASSWORD"].encode(), bcrypt.gensalt()).decode(),))
-
+# ========== AI SUPPORT ==========
 def order_facts(order_id):
     data = snapshot(order_id)
     row = query("""SELECT EXTRACT(EPOCH FROM now() - at)::float / 60 AS m FROM order_events
@@ -397,8 +390,7 @@ def order_facts(order_id):
     paid = query("SELECT paid FROM orders WHERE id=%s", (order_id,))["paid"]
     mins = round(row["m"]) if row else 0
     status = data["status"]
-    # the delay reason is decided by rules, not by the AI
-    reason = "none"
+    reason = "none"   # decided by rules, not by the AI
     if status == "PLACED" and not paid:
         reason = "payment_pending"
     elif status in ("PLACED", "ACCEPTED") and mins > 20:
@@ -410,10 +402,6 @@ def order_facts(order_id):
     return {"order_id": order_id, "status": status, "minutes_in_status": mins,
             "eta_minutes": data["eta_minutes"], "rider_assigned": data["rider"] is not None,
             "delay_reason": reason}
-
-class Question(BaseModel):
-    question: str = Field(min_length=3, max_length=300)
-    order_id: int | None = None
 
 TOOLS = [{"type": "function", "function": {
     "name": "get_order_status", "description": "Real data about the customer's order",
@@ -430,18 +418,17 @@ def ask_ai(messages, choice):
 @app.post("/api/support/ask")
 def support(body: Question, user=Depends(current_user)):
     order_id = body.order_id
-    if order_id is None:   # use the customer's latest order
+    if order_id is None:
         last = query("SELECT id FROM orders WHERE customer_id=%s ORDER BY id DESC LIMIT 1", (user["sub"],))
         if not last:
             return {"answer": "You have no orders yet.", "facts": None}
         order_id = last["id"]
-    find_order(order_id, user)   # blocks other people's orders
+    find_order(order_id, user)
     facts = order_facts(order_id)
     try:
         messages = [{"role": "system", "content": "You are food delivery support. Use only the tool data. Never guess. Be brief."},
                     {"role": "user", "content": body.question}]
-        first = ask_ai(messages, "required")
-        calls = first["tool_calls"]
+        calls = ask_ai(messages, "required")["tool_calls"]
         messages.append({"role": "assistant", "tool_calls": calls})
         for call in calls:
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(facts)})
@@ -455,20 +442,15 @@ def support(body: Question, user=Depends(current_user)):
 def delays(user=Depends(current_user)):
     if user["role"] != "admin":
         raise HTTPException(403, "Admin only")
-    row = query("SELECT array_agg(id) AS ids FROM (SELECT id FROM orders WHERE status NOT IN ('DELIVERED','CANCELLED') ORDER BY id DESC LIMIT 50) t")
+    row = query("""SELECT array_agg(id) AS ids FROM (SELECT id FROM orders
+                   WHERE status NOT IN ('DELIVERED','CANCELLED') ORDER BY id DESC LIMIT 50) t""")
     return [f for f in map(order_facts, row["ids"] or []) if f["delay_reason"] != "none"]
-  # ========== SPEED UP ==========
-from psycopg_pool import ConnectionPool
 
-# keep a few database connections open and reuse them
-pool = ConnectionPool(os.environ["DATABASE_URL"], min_size=2, max_size=10,
-                      kwargs={"row_factory": dict_row, "prepare_threshold": None},
-                      check=ConnectionPool.check_connection, open=True)
+# ========== START ==========
+# after a restart, queue orders still waiting for a rider
+waiting = query("SELECT array_agg(id) AS ids FROM orders WHERE status='READY' AND rider_id IS NULL")
+for order_id in waiting["ids"] or []:
+    later(order_id, 0)
 
-def query(sql, params=()):   # this newer version replaces the one at the top
-    with pool.connection() as conn:
-        cur = conn.execute(sql, params)
-        return cur.fetchone() if cur.description else None
-
-for _ in range(3):   # three more dispatch workers, four in total
+for _ in range(4):
     threading.Thread(target=worker, daemon=True).start()
