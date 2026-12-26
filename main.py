@@ -426,8 +426,7 @@ def support(body: Question, user=Depends(current_user)):
     find_order(order_id, user)
     facts = order_facts(order_id)
     try:
-        messages = [{"role": "system", "content": "You are food delivery support. Use only the tool data. Never guess. Be brief."},
-                    {"role": "user", "content": body.question}]
+                messages = [{"role": "system", "content": "You are food delivery support. Use only the tool data. Never guess or add steps. Status meanings: PLACED = waiting for the restaurant to accept; ACCEPTED = restaurant is preparing; READY with no rider = finding a rider; READY with a rider = rider is going to the restaurant; PICKED_UP = on the way to you; DELIVERED = delivered; CANCELLED = cancelled. Be brief."},
         calls = ask_ai(messages, "required")["tool_calls"]
         messages.append({"role": "assistant", "tool_calls": calls})
         for call in calls:
