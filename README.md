@@ -1,60 +1,41 @@
 # Tomato Live
 
-Backend for food order dispatch and live rider tracking, built with Python and FastAPI.
+Order dispatch and live tracking backend (Python, FastAPI, PostgreSQL, Redis).
 
-## Feature status
+Live: https://tomato-live-harisha.onrender.com  
+API docs: https://tomato-live-harisha.onrender.com/docs
 
-| Feature | Status |
-|---|---|
-| Server setup, `/health`, `/docs` | In progress |
-| M1 Login and roles | Not started |
-| M2 Order states, no duplicate orders | Not started |
-| M3 Rider locations | Not started |
-| M4 Dispatch | Not started |
-| M5 Live tracking and ETA | Not started |
-| M6 Payment webhook | Not started |
-| M7 AI support | Not started |
-| Test hooks (`/api/eval/actors`, rider offers) | Not started |
-| G1 Race tests, G2 Simulator | Not started |
-
-## Tech stack
-
-- Python and FastAPI (server)
-- PostgreSQL (permanent data, planned)
-- Redis (rider locations and job queue, planned)
-
-## Setup (Windows, Command Prompt)
-
-You need Python and Git installed.
-
-```
-git clone https://github.com/Harisha362/tomato-live.git
-cd tomato-live
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-uvicorn main:app --reload
-```
-
-Then open:
-
-- Health check: http://127.0.0.1:8000/health
-- API docs: http://127.0.0.1:8000/docs
-
-## Environment variables
-
-None yet. They will be listed in `.env.example` when added. Real secrets go in `.env`, which is never uploaded.
-
-## Live link
-
-Not deployed yet.
+## Setup
+1. `pip install -r requirements.txt`
+2. Set the variables listed in `.env.example` in your environment.
+3. `uvicorn main:app --reload`
 
 ## Test logins
+| Role | Email | Password |
+|---|---|---|
+| Customer | cust1@example.com | test12345 |
+| Restaurant | rest1@example.com | test12345 |
+| Rider | rider1@example.com | test12345 |
 
-Not available yet. They will be added with the login feature.
+Admin: `admin@tomato.live`, password set by `ADMIN_PASSWORD`.
+
+## Live tracking
+`GET /api/orders/{id}/track` with a Bearer token. It is an SSE stream that sends status, rider position and ETA every 2 seconds.
+
+## Tests
+- `python test_dispatch.py`: 20 parallel accepts, only one wins
+- `python simulator.py`: 200 orders, 100 riders, checks double assignment and capacity
+
+## Feature status
+| Feature | Status |
+|---|---|
+| Auth and roles, order states, idempotency | Built |
+| Rider locations, dispatch, SSE tracking, ETA | Built |
+| Signed payment webhook | Built |
+| AI support and delay reasons | Built |
+| Order batching, surge pricing, rate limiting | Not built |
 
 ## AI usage log
-
 | Date | Tool | Used for |
 |---|---|---|
-| 22 Dec 2026 | Claude | Project plan, setup steps, first server code, README draft |
+| 22 to 27 Dec 2026 | Claude | Plan, code generation, debugging, tests and documentation |
