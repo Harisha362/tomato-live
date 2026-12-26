@@ -414,7 +414,6 @@ def ask_ai(messages, choice):
                            "tools": TOOLS, "tool_choice": choice})
     res.raise_for_status()
     return res.json()["choices"][0]["message"]
-
 @app.post("/api/support/ask")
 def support(body: Question, user=Depends(current_user)):
     order_id = body.order_id
@@ -426,7 +425,12 @@ def support(body: Question, user=Depends(current_user)):
     find_order(order_id, user)
     facts = order_facts(order_id)
     try:
-                messages = [{"role": "system", "content": "You are food delivery support. Use only the tool data. Never guess or add steps. Status meanings: PLACED = waiting for the restaurant to accept; ACCEPTED = restaurant is preparing; READY with no rider = finding a rider; READY with a rider = rider is going to the restaurant; PICKED_UP = on the way to you; DELIVERED = delivered; CANCELLED = cancelled. Be brief."},
+        rules = ("You are food delivery support. Use only the tool data. Never guess or add steps. "
+                 "PLACED = waiting for the restaurant to accept. ACCEPTED = restaurant is preparing. "
+                 "READY without rider = finding a rider. READY with rider = rider going to restaurant. "
+                 "PICKED_UP = on the way to you. DELIVERED = delivered. CANCELLED = cancelled. Be brief.")
+        messages = [{"role": "system", "content": rules},
+                    {"role": "user", "content": body.question}]
         calls = ask_ai(messages, "required")["tool_calls"]
         messages.append({"role": "assistant", "tool_calls": calls})
         for call in calls:
